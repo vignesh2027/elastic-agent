@@ -11,8 +11,10 @@
 // the connection info in its config.
 //
 // The server only delivers configuration. Receivers report their status through
-// the collector like any other receiver, so the server ignores the observed state
-// they send back.
+// the collector like any other receiver, so the server only uses their check-ins
+// to tell whether a receiver gets its units. A receiver that doesn't get its
+// units can't show that in its status, so the server adds that to the component
+// states the collector reports (see ApplyStatus).
 package unitserver
 
 import (
@@ -24,6 +26,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/gofrs/uuid/v5"
 	"google.golang.org/grpc"
@@ -63,6 +66,14 @@ type componentUnits struct {
 	// the removal if the updates collapse or it reconnects in between.
 	configStateIdx uint64
 
+	// added is when the component was added, and lastCheckin when its receiver
+	// last checked in, zero if it never did.
+	added       time.Time
+	lastCheckin time.Time
+	// missedCheckins is how many check-ins the receiver missed, as of the last
+	// check-in period.
+	missedCheckins int
+
 	token      string
 	clientCert *authority.Pair
 }
@@ -86,6 +97,18 @@ type Server struct {
 	// updated is closed and replaced on every Update, for receivers whose
 	// component has no units yet.
 	updated chan struct{}
+
+	// checkinPeriod is how often receivers must check in.
+	checkinPeriod time.Duration
+	// serving is whether the server is listening, and startErr the error from
+	// the last attempt to start listening.
+	serving  bool
+	startErr error
+	// reportedStartErr is the start error as of the last check-in period, which
+	// ApplyStatus reports.
+	reportedStartErr error
+	// statusChanged receives when ApplyStatus changes what it applies.
+	statusChanged chan struct{}
 }
 
 // New returns a server that listens on address, a unix:// or npipe:// URL.
@@ -108,14 +131,31 @@ func New(logger *logger.Logger, address string, agentInfo info.Agent, maxMessage
 		components:     make(map[string]*componentUnits),
 		tokens:         make(map[string]string),
 		updated:        make(chan struct{}),
+		checkinPeriod:  defaultCheckinPeriod,
+		statusChanged:  make(chan struct{}, 1),
 	}, nil
 }
 
 // Start listens on the server's address and serves the control protocol in the
 // background until ctx is done. It returns once the server is listening, so
-// receivers started after it can connect right away, and it returns any error
-// in setting the server up.
+// receivers started after it can connect right away. If the server can't start
+// listening, Start returns the error, and the server tries again every check-in
+// period. Its receivers miss check-ins until it succeeds.
 func (s *Server) Start(ctx context.Context) error {
+	err := s.serve(ctx)
+	go s.checkReceivers(ctx)
+	return err
+}
+
+// serve starts listening, and serves in the background until ctx is done.
+func (s *Server) serve(ctx context.Context) (err error) {
+	defer func() {
+		s.mx.Lock()
+		defer s.mx.Unlock()
+		s.serving = err == nil
+		s.startErr = err
+	}()
+
 	certPool := x509.NewCertPool()
 	if !certPool.AppendCertsFromPEM(s.ca.Crt()) {
 		return errors.New("failed to add the certificate authority to the pool")
@@ -139,9 +179,14 @@ func (s *Server) Start(ctx context.Context) error {
 		server.Stop()
 	}()
 	go func() {
-		defer ipc.CleanupListener(s.logger, s.address)
-		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) && ctx.Err() == nil {
-			s.logger.Errorf("Unit server stopped serving at %s: %v", s.address, err)
+		err := server.Serve(listener)
+		ipc.CleanupListener(s.logger, s.address)
+		if err != nil && !errors.Is(err, grpc.ErrServerStopped) && ctx.Err() == nil {
+			s.logger.Errorf("Unit server stopped serving at %s, will restart: %v", s.address, err)
+			s.mx.Lock()
+			s.serving = false
+			s.startErr = err
+			s.mx.Unlock()
 		}
 	}()
 	s.logger.Infof("Serving units to OTel receivers at %s", s.address)
@@ -203,9 +248,19 @@ func (s *Server) newComponentUnits() (*componentUnits, error) {
 	return &componentUnits{
 		units:      make(map[unitKey]*proto.UnitExpected),
 		changed:    make(chan struct{}),
+		added:      time.Now(),
 		token:      token.String(),
 		clientCert: clientCert,
 	}, nil
+}
+
+// checkedIn records a check-in from the receiver of a component.
+func (s *Server) checkedIn(componentID string) {
+	s.mx.Lock()
+	defer s.mx.Unlock()
+	if cu, ok := s.components[componentID]; ok {
+		cu.lastCheckin = time.Now()
+	}
 }
 
 // ConnectionInfo returns the connection info for a component's receiver, in the
@@ -322,9 +377,10 @@ func (s *Server) CheckinV2(server proto.ElasticAgent_CheckinV2Server) error {
 	}
 	chunking := slices.Contains(first.Supports, proto.ConnectionSupports_CheckinChunking)
 	s.logger.Debugf("OTel receiver for component %s connected", componentID)
+	s.checkedIn(componentID)
 
 	// The receiver reports its status through the collector, so observed
-	// check-ins are only read to notice when the stream ends.
+	// check-ins only tell that the receiver is still connected.
 	recvDone := make(chan error, 1)
 	go func() {
 		for {
@@ -332,6 +388,7 @@ func (s *Server) CheckinV2(server proto.ElasticAgent_CheckinV2Server) error {
 				recvDone <- err
 				return
 			}
+			s.checkedIn(componentID)
 		}
 	}()
 

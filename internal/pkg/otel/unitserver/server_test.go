@@ -25,6 +25,7 @@ import (
 	"github.com/elastic/elastic-agent-client/v7/pkg/proto"
 	"github.com/elastic/elastic-agent/internal/pkg/agent/application/info"
 	"github.com/elastic/elastic-agent/pkg/component"
+	"github.com/elastic/elastic-agent/pkg/component/runtime"
 	"github.com/elastic/elastic-agent/pkg/core/logger/loggertest"
 )
 
@@ -90,6 +91,12 @@ func TestServer(t *testing.T) {
 		stopDrain()
 	}()
 
+	assert.Eventually(t, func() bool {
+		s.mx.Lock()
+		defer s.mx.Unlock()
+		return !s.components["synthetics-default"].lastCheckin.IsZero()
+	}, 10*time.Second, 10*time.Millisecond, "the receiver's check-in should be recorded")
+
 	units := map[string]*client.Unit{}
 	for range 2 {
 		change := waitForChange(t, changes)
@@ -130,6 +137,98 @@ func TestServerStartError(t *testing.T) {
 	s, err := New(log, "unix://"+filepath.Join(file, "units.sock"), &info.AgentInfo{}, 1024)
 	require.NoError(t, err)
 	assert.Error(t, s.Start(t.Context()))
+}
+
+// A component whose receiver doesn't check in is degraded, and fails with all
+// its units after maxCheckinMisses check-ins, as a beat process would. A server
+// that can't start keeps trying, and says so in the status meanwhile.
+func TestApplyStatus(t *testing.T) {
+	log, _ := loggertest.New("unitserver")
+	// A socket under a regular file can't be created.
+	dir := filepath.Join(t.TempDir(), "dir")
+	require.NoError(t, os.WriteFile(dir, nil, 0o600))
+	socket := filepath.Join(dir, "units.sock")
+	s, err := New(log, "unix://"+socket, &info.AgentInfo{}, 1024)
+	require.NoError(t, err)
+	const period = 50 * time.Millisecond
+	s.checkinPeriod = period
+
+	comp := controlProtocolComponent("synthetics-default", "@every 1m")
+	other := component.Component{ID: "filestream-default"}
+	s.Update([]component.Component{comp, other})
+	require.Error(t, s.Start(t.Context()))
+
+	// The collector reports both components as healthy.
+	healthy := func(comp component.Component) runtime.ComponentComponentState {
+		units := make(map[runtime.ComponentUnitKey]runtime.ComponentUnitState)
+		for _, unit := range comp.Units {
+			units[runtime.ComponentUnitKey{UnitID: unit.ID, UnitType: unit.Type}] = runtime.ComponentUnitState{State: client.UnitStateHealthy}
+		}
+		return runtime.ComponentComponentState{
+			Component: comp,
+			State:     runtime.ComponentState{State: client.UnitStateHealthy, Message: "Healthy", Units: units},
+		}
+	}
+	// status waits for the status to change, and returns what it applies to
+	// the component.
+	status := func() runtime.ComponentState {
+		select {
+		case <-s.StatusChanged():
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "timed out waiting for a status change")
+		}
+		states := []runtime.ComponentComponentState{healthy(comp), healthy(other)}
+		s.ApplyStatus(states)
+		assert.Equal(t, healthy(other), states[1], "other components should be left as they are")
+		return states[0].State
+	}
+	// statusUntil waits for the component to be in the given state.
+	statusUntil := func(state client.UnitState) runtime.ComponentState {
+		for {
+			if st := status(); st.State == state {
+				return st
+			}
+		}
+	}
+
+	degraded := statusUntil(client.UnitStateDegraded)
+	assert.Contains(t, degraded.Message, "Degraded: the receiver missed")
+	assert.Contains(t, degraded.Message, "failed to start serving its units", "the message should say why the receiver can't check in")
+	assert.Equal(t, healthy(comp).State.Units, degraded.Units, "only the component should be degraded")
+
+	failed := statusUntil(client.UnitStateFailed)
+	assert.Contains(t, failed.Message, "the receiver missed 3 check-ins")
+	require.Len(t, failed.Units, 2)
+	for key, unit := range failed.Units {
+		assert.Equal(t, client.UnitStateFailed, unit.State, "unit %s should fail with the component", key.UnitID)
+		assert.Equal(t, failed.Message, unit.Message)
+	}
+
+	// Once it can, the server starts by itself, and the status no longer
+	// mentions the start error.
+	require.NoError(t, os.Remove(dir))
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	started := status()
+	assert.Equal(t, client.UnitStateFailed, started.State, "the receiver still hasn't checked in")
+	assert.NotContains(t, started.Message, "failed to start serving")
+	_, err = os.Stat(socket)
+	assert.NoError(t, err, "the server should be listening")
+
+	// A receiver that checks in is no longer reported.
+	go func() {
+		for {
+			s.checkedIn(comp.ID)
+			select {
+			case <-t.Context().Done():
+				return
+			case <-time.After(period / 5):
+			}
+		}
+	}()
+	statusUntil(client.UnitStateHealthy)
+	states := []runtime.ComponentComponentState{healthy(comp)}
+	s.ApplyStatus(states)
+	assert.Equal(t, healthy(comp), states[0], "a receiver that checks in should leave the state as it is")
 }
 
 // A unit that is removed and added again gets a new config state index, so a
